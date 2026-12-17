@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<title>魁タイマーcodev232</title>
+<title>魁タイマーcodev233</title>
 <style>
   /* 大きさの基準：1rem ＝ 画面の高さの10%。ただし横幅が足りない画面（4:3など）では横幅に合わせて小さくする */
   html { font-size: 10vh; }
@@ -887,7 +887,7 @@
 
 <!-- 設定画面 -->
 <div id="setup" class="screen on">
-<div id="verTag">codev232</div>
+<div id="verTag">codev233</div>
  <div id="pauseBanner">一時停止中</div>
  <div class="modeBar" id="modeBar">
   <div id="myMark" title="マイタイマー使用中"><svg viewBox="0 0 24 24" width="100%" height="100%"><circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M12 6.5 V12 L15.8 14.3" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
@@ -2333,30 +2333,69 @@
   function recStop() {
     var p = recPlaying; recPlaying = null;
     if (!p) return;
+    p.stopped = true;                          // 自分で止めた（鳴らし直さない）
     try { if (p.src && p.src.stop) p.src.stop(0); } catch (e) {}
     try { if (p.el) p.el.pause(); } catch (e) {}
   }
-  function playRec(r, onEnd) {
+  // codev233：iPhone で録音が「しあ」で切れた対策。iPhone は、読み上げがはじまると、ほかの音を止めてしまうことがある
+  var unlockBusy = false;                      // スタート直後の「読み上げの準備」をしているあいだ
+  function waitQuiet(fn) {                     // ① 準備の読み上げ・ほかの読み上げが終わってから鳴らす（長くても3秒まで待つ）
+    var t0 = Date.now();
+    (function chk() {
+      var busy = unlockBusy; try { busy = busy || !!(synth && (synth.speaking || synth.pending)); } catch (e) {}
+      if (!busy || Date.now() - t0 > 3000) fn(); else setTimeout(chk, 100);
+    })();
+  }
+  function recPrepare() {                      // ④ スタートを押したとき、録音を先に音に直しておく（鳴りはじめが遅れないように）
+    if (!ctx) return;
+    RECS.forEach(function (r) {
+      if (r.buf || r.decoding) return;
+      r.decoding = true;
+      try {
+        var p = ctx.decodeAudioData(recBytes(r), function (b) { r.buf = b; r.decoding = false; }, function () { r.decoding = false; });
+        if (p && p.catch) p.catch(function () {});
+      } catch (e) { r.decoding = false; }
+    });
+  }
+  function playRec(r, onEnd, retry) {
     recStop();
-    var me = {}, ended = false;
+    var me = {}, ended = false, g = speakGen;
     function fin() { if (ended) return; ended = true; if (recPlaying === me) recPlaying = null; if (onEnd) onEnd(); }
+    function cutShort(dur) { return !me.stopped && !retry && me.t0 && (Date.now() - me.t0) / 1000 < dur - 0.3; }
+    function again() {                         // ③ 途中で止められたら、1回だけ はじめから鳴らし直す
+      if (ended) return; ended = true;         // recPlaying は残す（そのあいだ ほかの読み上げを待たせる）
+      setTimeout(function () {
+        if (g !== speakGen || recPlaying !== me) return;   // そのあいだに止めた
+        try { if (ctx && ctx.state !== "running" && ctx.resume) ctx.resume(); } catch (e) {}
+        playRec(r, onEnd, true);
+      }, 300);
+    }
     recPlaying = me;
     function byElement() {                      // 合図音の仕組みが使えないとき（一時停止中の試し聞きなど）
       try {
         var el = new Audio("data:audio/mpeg;base64," + r.b64);
         el.volume = Math.max(0, Math.min(1, cfg.vol / 100));
         el.onended = fin; el.onerror = fin; me.el = el;
+        el.onpause = function () { if (!el.ended && !me.stopped) { if (cutShort(el.duration || 0)) again(); else fin(); } };
+        me.t0 = Date.now();
         var pr = el.play(); if (pr && pr.catch) pr.catch(fin);
       } catch (e) { fin(); }
     }
     initAudio();
-    if (!ctx || !master || ctx.state === "suspended") { byElement(); return true; }
+    if (!ctx || !master || (running && paused)) { byElement(); return true; }
     function go(buf) {
       if (recPlaying !== me) return;           // 待っているあいだに止めた
-      try {
-        var src = ctx.createBufferSource(); src.buffer = buf; src.connect(master);   // 音量は合図音と同じ
-        src.onended = fin; me.src = src; src.start(0);
-      } catch (e) { byElement(); }
+      function start() {
+        if (recPlaying !== me) return;
+        if (ctx.state !== "running") { byElement(); return; }
+        try {
+          var src = ctx.createBufferSource(); src.buffer = buf; src.connect(master);   // 音量は合図音と同じ
+          src.onended = function () { if (cutShort(buf.duration)) again(); else fin(); };
+          me.src = src; me.t0 = Date.now(); src.start(0);
+        } catch (e) { byElement(); }
+      }
+      if (ctx.state === "running") start();
+      else { try { if (ctx.resume) ctx.resume(); } catch (e) {} setTimeout(start, 300); }   // iPhone で止められていたら、起こしてから
     }
     if (r.buf) { go(r.buf); return true; }
     try {
@@ -2369,11 +2408,24 @@
   function sayOnce(text, onEnd) {
     var r = recIn(text);
     if (!r) return speak(text, onEnd);
-    var rest = String(text).split(r.tok).join("").replace(/^[\s、。,.]+|[\s、。,.]+$/g, "");
-    return playRec(r, function () { if (rest && speak(rest, onEnd)) return; if (onEnd) onEnd(); });
+    var rest = String(text).split(r.tok).join("").replace(/^[\s、。,.]+|[\s、。,.]+$/g, ""), g = speakGen;
+    waitQuiet(function () {
+      if (g !== speakGen) return;              // 待っているあいだに止めた
+      playRec(r, function () { if (rest && speak(rest, onEnd)) return; if (onEnd) onEnd(); });
+    });
+    return true;
   }
   function speak(text, onEnd) {
     if (!synth || !text) return false;
+    if (recPlaying) {                          // ② 録音が鳴っているあいだは、読み上げを録音のあとに回す
+      var g0 = speakGen, t0 = Date.now();
+      (function w() {
+        if (g0 !== speakGen) return;
+        if (recPlaying && Date.now() - t0 < 15000) { setTimeout(w, 100); return; }
+        speak(text, onEnd);
+      })();
+      return true;
+    }
     try {
       var u = new SpeechSynthesisUtterance(text);
       u.lang = "ja-JP";
@@ -2410,7 +2462,13 @@
   }
   function unlockSpeech() {        // iPhone：最初はボタン操作の中で一度話させておく
     if (!synth) return;
-    try { var u = new SpeechSynthesisUtterance(" "); u.volume = 0; synth.speak(u); } catch (e) {}
+    try {
+      var u = new SpeechSynthesisUtterance(" "); u.volume = 0;
+      unlockBusy = true;                       // codev233：この準備が終わるまで、録音は待つ
+      var done = function () { unlockBusy = false; };
+      u.onend = done; u.onerror = done; setTimeout(done, 1200);   // 終わった合図が来ない端末でも1.2秒で
+      synth.speak(u);
+    } catch (e) { unlockBusy = false; }
   }
   function stopSpeech() {
     speakGen++;                                  // 続きのくり返しも止める
@@ -3724,6 +3782,7 @@
     goFullLandscape();
     initAudio();
     unlockSpeech();
+    recPrepare();                            // codev233：録音を先に準備
     if (BASE_SOUND) startSound();
     keepAwake();
     $("setup").className = "screen";
